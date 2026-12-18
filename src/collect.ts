@@ -7,15 +7,17 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import * as readline from 'node:readline'
 import { Attributor, baseName, chars, emptyOwn, toolCat, toolKey, type Breakdown, type Cat, type Own, type Step } from './attrib'
+import { config } from './config'
 import { addHit, limitOf, type LimitHit } from './limits'
 
 export type Tok = { inp: number; cw: number; cr: number; out: number; calls: number }
-export type DayModel = Tok & { day: string; model: string }
+/** `cw1`: the part of `cw` written to the 1-hour cache (Claude), for the price. */
+export type DayModel = Tok & { day: string; model: string; cw1?: number }
 export type Session = {
   id: string
   bot: string
   prov: 'claude' | 'codex' | 'omp'
-  kind: string // station:<name> | chat
+  kind: string // station:<name> | chat | worker | lookaround
   project: string // factory project name, or ''
   projectPath: string
   rows: DayModel[]
@@ -43,7 +45,7 @@ export type { Run }
 
 // BOT_METRICS_HOME points the collector at another home folder (tests use a made-up one).
 const HOME = process.env.BOT_METRICS_HOME || os.homedir()
-const CACHE_VERSION = 9
+const CACHE_VERSION = 10
 export const STATE_DIR = path.join(HOME, '.orca', 'state', 'bot-metrics')
 // The version is in the file name, so two copies of the plugin on different versions keep their own cache.
 const CACHE_FILE = path.join(STATE_DIR, `cache-v${CACHE_VERSION}.json`)
@@ -52,9 +54,12 @@ const BOT_NAMES: Record<string, string> = { monicai: 'Monica', 'big-head': 'Big 
 /** A bot's display name from its folder; a bot from another host is `<folder>@<host>` and shows the host. */
 export function botName(folder: string): string {
   const at = folder.indexOf('@')
-  if (at > 0) return `${botName(folder.slice(0, at))} (${folder.slice(at + 1)})`
-  return BOT_NAMES[folder] ?? folder.charAt(0).toUpperCase() + folder.slice(1)
+  if (at >= 0) return `${botName(folder.slice(0, at))} (${folder.slice(at + 1)})`
+  if (!folder) return OTHER_NAME
+  return config().botNames?.[folder] ?? BOT_NAMES[folder] ?? folder.charAt(0).toUpperCase() + folder.slice(1)
 }
+/** Sessions outside the bots' folders (config `includeOtherSessions`) have no bot folder and show this name. */
+export const OTHER_NAME = 'Outside bot folders'
 export function total(t: Tok): number {
   return t.inp + t.cw + t.cr + t.out
 }
@@ -81,8 +86,11 @@ export function writes(name: string, input: string): boolean {
 }
 // The first message of Orca's own "Look around" sweep (the bot's Suggestions setting), not a station or a chat.
 const LOOK_AROUND = 'Look around: find what is waiting on your owner'
+// The start of the first message of a worker Orca dispatched. A worker started in a bot's folder is not the bot's chat.
+const WORKER = 'You are a dispatched worker'
 
-function classify(first: string): { kind: string; project: string; projectPath: string } {
+export function classify(first: string): { kind: string; project: string; projectPath: string } {
+  if (first.trimStart().slice(0, 700).includes(WORKER)) return { kind: 'worker', project: '', projectPath: '' }
   if (first.includes(LOOK_AROUND)) return { kind: 'lookaround', project: '', projectPath: '' }
   const m = STATION_RE.exec(first)
   if (m) return { kind: 'station:' + m[3], project: m[1], projectPath: m[2] }
@@ -91,7 +99,7 @@ function classify(first: string): { kind: string; project: string; projectPath: 
   return { kind: 'chat', project: '', projectPath: '' }
 }
 
-function addRow(rows: Map<string, DayModel>, ms: number, model: string, t: Omit<Tok, 'calls'>): void {
+function addRow(rows: Map<string, DayModel>, ms: number, model: string, t: Omit<Tok, 'calls'> & { cw1?: number }): void {
   const day = dayOf(ms)
   const key = day + '|' + model
   let r = rows.get(key)
@@ -101,6 +109,36 @@ function addRow(rows: Map<string, DayModel>, ms: number, model: string, t: Omit<
   r.cr += t.cr
   r.out += t.out
   r.calls += 1
+  if (t.cw1) r.cw1 = (r.cw1 ?? 0) + t.cw1
+}
+
+/** Claude's 1-hour cache writes of a usage block. */
+function cw1Of(u: any): number {
+  return u?.cache_creation?.ephemeral_1h_input_tokens ?? 0
+}
+
+/**
+ * Calls an advisor model made inside one Claude reply (`usage.iterations` of type `advisor_message`). Their tokens are
+ * not in the reply's own usage, so they are counted as calls of their own model, named `advisor <model>`.
+ */
+type AdvisorRow = Omit<DayModel, 'day' | 'calls'> & { cw1: number }
+function advisorRows(u: any): AdvisorRow[] {
+  const out: AdvisorRow[] = []
+  if (!Array.isArray(u?.iterations)) return out
+  for (const it of u.iterations) {
+    if (it?.type !== 'advisor_message') continue
+    const c5 = it.cache_creation?.ephemeral_5m_input_tokens ?? 0
+    const c1 = it.cache_creation?.ephemeral_1h_input_tokens ?? 0
+    out.push({
+      model: 'advisor ' + (it.model ?? '?'),
+      inp: it.input_tokens ?? 0,
+      cw: Math.max(it.cache_creation_input_tokens ?? 0, c5 + c1),
+      cr: it.cache_read_input_tokens ?? 0,
+      out: it.output_tokens ?? 0,
+      cw1: c1
+    })
+  }
+  return out
 }
 
 function countPrs(line: string, votes: Map<number, number>): void {
@@ -149,6 +187,9 @@ function ownOf(content: unknown): Own {
 
 /** One Claude Code transcript. Each model reply is counted once, by message id. */
 async function readClaude(file: string, bot: string): Promise<Session | null> {
+  // A subagent's own transcript (…/subagents/…) is all side-chain lines: those are its calls. Elsewhere a side-chain
+  // line is a copy kept in the parent transcript and is skipped.
+  const subFile = /[\\/]subagents[\\/]/.test(file)
   const seen = new Map<string, { ms: number; model: string; u: Record<string, number> }>()
   const votes = new Map<number, number>()
   const tools = new Map<string, [string, any]>()
@@ -173,7 +214,7 @@ async function readClaude(file: string, bot: string): Promise<Session | null> {
     } catch {
       continue
     }
-    if (d.isSidechain) continue
+    if (d.isSidechain && !subFile) continue
     const ms = d.timestamp ? Date.parse(d.timestamp) : 0
     if (ms) {
       if (!t0) t0 = ms
@@ -220,14 +261,15 @@ async function readClaude(file: string, bot: string): Promise<Session | null> {
     }
     const u = m?.usage
     if (!u || !m.model || m.model === '<synthetic>' || !ms) continue
+    // A reply streamed in pieces is written once per piece with the same id: count it once, with its last usage.
     const key = m.id ?? d.uuid
     if (!seen.has(key)) {
       seen.set(key, { ms, model: m.model, u })
       at.call(ms, (u.input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0), u.output_tokens ?? 0, ownOf(m.content), u.cache_read_input_tokens ?? 0)
       lastCallId = key
-    } else if (key === lastCallId) {
+    } else {
       seen.get(key)!.u = u
-      at.touchLast(u.output_tokens ?? 0, ownOf(m.content))
+      if (key === lastCallId) at.touchLast(u.output_tokens ?? 0, ownOf(m.content))
     }
   }
   if (!seen.size) return null
@@ -237,13 +279,17 @@ async function readClaude(file: string, bot: string): Promise<Session | null> {
       inp: u.input_tokens ?? 0,
       cw: u.cache_creation_input_tokens ?? 0,
       cr: u.cache_read_input_tokens ?? 0,
-      out: u.output_tokens ?? 0
+      out: u.output_tokens ?? 0,
+      cw1: cw1Of(u)
     })
+    for (const a of advisorRows(u)) addRow(rows, ms, a.model, a)
   }
   const cl = classify(first ?? '')
+  // A subagent's lines carry its parent's sessionId: keep its own id so a replay opens the right run.
+  if (subFile) id = path.basename(path.dirname(path.dirname(file))) + '/' + path.basename(file, '.jsonl')
   return {
     id, bot, prov: 'claude', ...cl, rows: [...rows.values()], noreply: !wrote && last.slice(-200).includes('NO_REPLY'),
-    t0, t1, ws, pr: topVote(votes), sub: /[\\/]subagents[\\/]/.test(file), ...at.finish(dayOf), ...(limits.length ? { limits } : {})
+    t0, t1, ws, pr: topVote(votes), sub: subFile, ...at.finish(dayOf), ...(limits.length ? { limits } : {})
   }
 }
 
@@ -635,22 +681,54 @@ const CLAUDE_BOT_RE = /--orca-bots-(.+?)(?:-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-
 
 type Source = { file: string; bot: string; host: string; prov: Session['prov'] }
 
+/**
+ * Claude Code `projects` folders of one home: ~/.claude/projects and the account profiles Orca runs Claude under
+ * (`<Orca data>/claude-profiles/<id>/home/projects`, one per account).
+ */
+function claudeRoots(home: string): string[] {
+  const roots = [path.join(home, '.claude', 'projects')]
+  for (const data of [path.join(home, 'Library', 'Application Support', 'orca'), path.join(home, '.config', 'orca')]) {
+    let ids: string[] = []
+    try {
+      ids = fs.readdirSync(path.join(data, 'claude-profiles'))
+    } catch {
+      continue
+    }
+    for (const id of ids.sort()) roots.push(path.join(data, 'claude-profiles', id, 'home', 'projects'))
+  }
+  return roots
+}
+
 /** The transcript files of one home changed since `since`. */
 function sources(home: string, host: string, since: number): Source[] {
   const files: Source[] = []
-  const claudeRoot = path.join(home, '.claude', 'projects')
-  let dirs: string[] = []
-  try {
-    dirs = fs.readdirSync(claudeRoot)
-  } catch {
-    /* no Claude transcripts */
-  }
-  for (const d of dirs) {
-    const m = CLAUDE_BOT_RE.exec(d)
-    if (!m) continue
-    const list: string[] = []
-    walk(path.join(claudeRoot, d), list, since)
-    for (const f of list) files.push({ file: f, bot: m[1], host, prov: 'claude' })
+  const cfg = config()
+  // A profile's folder can be a link to another one: each file is listed once, by its real path.
+  const seen = new Set<string>()
+  for (const claudeRoot of claudeRoots(home)) {
+    let dirs: string[] = []
+    try {
+      dirs = fs.readdirSync(claudeRoot)
+    } catch {
+      continue // no Claude transcripts here
+    }
+    for (const d of dirs) {
+      const m = CLAUDE_BOT_RE.exec(d)
+      if (!m && !cfg.includeOtherSessions) continue
+      const list: string[] = []
+      walk(path.join(claudeRoot, d), list, since)
+      for (const f of list) {
+        let real = f
+        try {
+          real = fs.realpathSync(f)
+        } catch {
+          continue
+        }
+        if (seen.has(real)) continue
+        seen.add(real)
+        files.push({ file: real, bot: m ? m[1] : '', host, prov: 'claude' })
+      }
+    }
   }
   const codex: string[] = []
   walk(path.join(home, '.codex', 'sessions'), codex, since)
@@ -753,7 +831,23 @@ export async function scan(
     }
   }
   if (home === HOME) saveCache(next)
-  return { sessions, scanned, reused, ms: Date.now() - started }
+  return { sessions: withParents(sessions, next.files), scanned, reused, ms: Date.now() - started }
+}
+
+/**
+ * A Claude subagent (<session>/subagents/agent-….jsonl) is part of the run in <session>.jsonl: it takes that run's
+ * kind, project and PR, so its tokens count where its parent's do. Its own first message is only the task it was given.
+ */
+function withParents(sessions: Session[], files: Record<string, FileEntry>): Session[] {
+  const byFile = new Map<Session, string>()
+  for (const [f, e] of Object.entries(files)) if (e.session) byFile.set(e.session, f)
+  return sessions.map((s) => {
+    const f = s.sub ? byFile.get(s) : undefined
+    const m = f ? /^(.*)[\\/]subagents[\\/][^\\/]+$/.exec(f) : null
+    const parent = m ? files[m[1] + '.jsonl']?.session : null
+    if (!parent) return s
+    return { ...s, kind: parent.kind, project: parent.project, projectPath: parent.projectPath, ws: s.ws || parent.ws, pr: s.pr || parent.pr }
+  })
 }
 
 /** Reads a project's run log (`<repo>/.git/factory/runs.jsonl`, the bot run log standard; older lines too). */

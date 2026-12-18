@@ -818,6 +818,7 @@
       ${kpi('var(--grn)', 'Re-read', p1(100 * w.rereadShare), `first read ${fmt(w.total * (1 - w.rereadShare))}`)}
       ${kpi('var(--pnk)', 'Start-up', fmt(w.startupAvg), 'context per run, every call')}
       ${kpi('var(--red)', 'No work', fmt(t.noreplyTokens), `${int(t.noreplySessions)} runs ended NO_REPLY`)}
+      ${typeof t.usd === 'number' ? kpi('var(--yel)', 'Cost', 'US$ ' + t.usd.toLocaleString('en-US', { maximumFractionDigits: 0 }), t.unpriced ? `${fmt(t.unpriced)} tokens without a price` : 'at the prices in your config') : ''}
     </div>`
     if (d.budget) h += panel('This week', d.budget.over && !d.budget.early ? 'var(--red)' : 'var(--grn)', budgetBody(d.budget), `${esc(DAYS[d.budget.settings.startDay])} to ${esc(DAYS[(d.budget.settings.startDay + 6) % 7])} · <button class="linkb" style="margin:0" data-act="view" data-v="optimize">change</button>`)
     h += panel('Usage · timeline', 'var(--grn)', timeline(d), `${S.days === 1 ? 'hourly' : (d.series.step / 3600000) + 'h buckets'}`, true)

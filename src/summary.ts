@@ -2,6 +2,7 @@
 import { CATS, type Step } from './attrib'
 import { botName, dayOf, total, type Run, type Session, type Tok } from './collect'
 import type { BudgetView } from './budget'
+import { config, costOf, type Price } from './config'
 import { limitGroups, WAKE_MS, type LimitGroup } from './limits'
 
 export type Totals = {
@@ -12,10 +13,13 @@ export type Totals = {
   calls: number
   noreplySessions: number
   noreplyTokens: number
+  /** US$ at the prices in the config, null when it sets none; `unpriced`: tokens of models it has no price for. */
+  usd: number | null
+  unpriced: number
 }
 /** Tokens by category (attrib.ts CATS). */
 export type Cats = Record<string, number>
-export type Group = { key: string; total: number; fresh: number; out: number; sessions: number; calls: number; noreply: number; noreplyTokens: number; avg: number; cats: Cats }
+export type Group = { key: string; total: number; fresh: number; out: number; sessions: number; calls: number; noreply: number; noreplyTokens: number; avg: number; cats: Cats; usd?: number }
 export type TopSession = { id: string; bot: string; kind: string; project: string; model: string; total: number; calls: number; start: number; noreply: boolean; pr: number; startup: number; cats: Cats }
 export type Flow = {
   project: string
@@ -131,19 +135,25 @@ const KIND_LABEL: Record<string, string> = {
   'station:security': 'Security',
   'station:nhip': 'Nhịp alarm',
   chat: 'Chat / handoff',
+  worker: 'Worker',
   lookaround: 'Look around'
 }
 export function kindLabel(kind: string): string {
   return KIND_LABEL[kind] ?? kind.replace(/^station:/, '')
 }
 
-type Slice = { tok: Tok; model: string }
-/** A session's tokens inside [fromDay, toDay], and the model that did most of them. */
-function slice(s: Session, fromDay: string, toDay: string): Slice | null {
+type Slice = { tok: Tok; model: string; usd: number; unpriced: number }
+/** A session's tokens inside [fromDay, toDay], the model that did most of them, and their US$ (see Totals.usd). */
+function slice(s: Session, fromDay: string, toDay: string, prices: Record<string, Price> | undefined): Slice | null {
   const tok: Tok = { inp: 0, cw: 0, cr: 0, out: 0, calls: 0 }
   const perModel = new Map<string, number>()
+  let usd = 0
+  let unpriced = 0
   for (const r of s.rows) {
     if (r.day < fromDay || r.day > toDay) continue
+    const c = costOf(r.model, r, prices)
+    if (c === null) unpriced += total(r)
+    else usd += c
     tok.inp += r.inp
     tok.cw += r.cw
     tok.cr += r.cr
@@ -155,23 +165,29 @@ function slice(s: Session, fromDay: string, toDay: string): Slice | null {
   let model = ''
   let best = -1
   for (const [m, v] of perModel) if (v > best) ((model = m), (best = v))
-  return { tok, model }
+  return { tok, model, usd, unpriced }
 }
 
 function emptyTotals(): Totals {
-  return { total: 0, fresh: 0, out: 0, sessions: 0, calls: 0, noreplySessions: 0, noreplyTokens: 0 }
+  return { total: 0, fresh: 0, out: 0, sessions: 0, calls: 0, noreplySessions: 0, noreplyTokens: 0, usd: null, unpriced: 0 }
 }
 function totalsOf(sessions: Session[], fromDay: string, toDay: string): Totals {
   const t = emptyTotals()
+  const prices = config().prices
+  if (prices) t.usd = 0
   for (const s of sessions) {
-    const sl = slice(s, fromDay, toDay)
+    const sl = slice(s, fromDay, toDay, prices)
     if (!sl) continue
     const all = total(sl.tok)
+    if (t.usd !== null) {
+      t.usd += sl.usd
+      t.unpriced += sl.unpriced
+    }
     t.total += all
     t.fresh += sl.tok.inp + sl.tok.cw + sl.tok.out
     t.out += sl.tok.out
     t.calls += sl.tok.calls
-    t.sessions += 1
+    if (!s.sub) t.sessions += 1
     if (s.noreply) {
       t.noreplySessions += 1
       t.noreplyTokens += all
@@ -180,10 +196,11 @@ function totalsOf(sessions: Session[], fromDay: string, toDay: string): Totals {
   return t
 }
 
-function group(map: Map<string, Group>, key: string, tok: Tok, noreply: boolean, countSession: boolean, cats?: Cats): void {
+function group(map: Map<string, Group>, key: string, tok: Tok, noreply: boolean, countSession: boolean, cats?: Cats, usd?: number | null): void {
   let g = map.get(key)
   if (!g) map.set(key, (g = { key, total: 0, fresh: 0, out: 0, sessions: 0, calls: 0, noreply: 0, noreplyTokens: 0, avg: 0, cats: {} }))
   if (cats) addCats(g.cats, cats)
+  if (typeof usd === 'number') g.usd = (g.usd ?? 0) + usd
   const all = total(tok)
   g.total += all
   g.fresh += tok.inp + tok.cw + tok.out
@@ -609,13 +626,15 @@ export function build(input: BuildInput): Summary {
   const prCost = new Map<string, PrCost>()
   const tokensByProjectPr = new Map<string, Map<number, number>>()
 
+  const prices = config().prices
   for (const s of sessions) {
-    const sl = slice(s, fromDay, toDay)
+    const sl = slice(s, fromDay, toDay, prices)
     if (sl) {
       const all = total(sl.tok)
       const cats = catsOf(s, fromDay, toDay)
-      group(byBot, botName(s.bot), sl.tok, s.noreply, true, cats)
-      group(byKind, kindLabel(s.kind), sl.tok, s.noreply, true, cats)
+      const usd = prices ? sl.usd : null
+      group(byBot, botName(s.bot), sl.tok, s.noreply, !s.sub, cats, usd)
+      group(byKind, kindLabel(s.kind), sl.tok, s.noreply, !s.sub, cats, usd)
       if (s.kind.startsWith('station:')) {
         const st = s.kind.slice('station:'.length)
         byStation[st] = (byStation[st] ?? 0) + all
@@ -623,7 +642,7 @@ export function build(input: BuildInput): Summary {
       const seenDay = new Set<string>()
       for (const r of s.rows) {
         if (r.day < fromDay || r.day > toDay) continue
-        group(byModel, r.model, r, s.noreply, false)
+        group(byModel, r.model, r, s.noreply, false, undefined, costOf(r.model, r, prices))
         group(byDay, r.day, r, s.noreply, !seenDay.has(r.day), seenDay.has(r.day) ? undefined : catsDay(s, r.day))
         seenDay.add(r.day)
       }
@@ -706,7 +725,8 @@ export type SummaryFile = {
   generatedAt: number
   days: number
   filter: Filter
-  totals: { tokens: number; calls: number; sessions: number; rereadShare: number; startupAvg: number }
+  /** `usd` and `unpriced` only when the config sets prices (see Totals). */
+  totals: { tokens: number; calls: number; sessions: number; rereadShare: number; startupAvg: number; usd?: number; unpriced?: number }
   byStation: Record<string, number>
   optimize: {
     id: string; title: string; category: string; now: number; save: number; effort: Effort
@@ -721,7 +741,10 @@ export function summaryFile(s: Summary): SummaryFile {
     generatedAt: s.generatedAt,
     days: s.days,
     filter: w.filter,
-    totals: { tokens: w.total, calls: w.calls, sessions: w.sessions, rereadShare: w.rereadShare, startupAvg: w.startupAvg },
+    totals: {
+      tokens: w.total, calls: w.calls, sessions: w.sessions, rereadShare: w.rereadShare, startupAvg: w.startupAvg,
+      ...(s.totals.usd !== null ? { usd: s.totals.usd, unpriced: s.totals.unpriced } : {})
+    },
     byStation: s.byStation,
     optimize: w.insights.map((i) => ({
       id: i.id, title: i.title, category: i.cat, now: i.now, save: i.save, effort: i.effort,

@@ -4,6 +4,9 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 
+// Tests count tokens on a made-up home: the settings file of the machine running them must not change the numbers.
+process.env.BOT_METRICS_CONFIG ??= path.join(os.tmpdir(), `bot-metrics-no-config-${process.pid}.json`)
+
 export function makeHome(now: number, ws = 'bot-reviewer-20261130T101045'): { home: string; project: string } {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'bot-metrics-'))
   const project = path.join(home, 'demo')

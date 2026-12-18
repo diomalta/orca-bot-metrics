@@ -17,6 +17,30 @@ machine and shows where their tokens go. Nothing is sent anywhere.
 The `orca` command ships inside the app. If it is not on your `PATH`, use
 `/Applications/Orca.app/Contents/Resources/bin/orca`.
 
+### Optional settings
+
+Bot Metrics reads an optional JSON file: `BOT_METRICS_CONFIG`, else `$XDG_CONFIG_HOME/orca-bot-metrics/config.json`,
+else `~/.config/orca-bot-metrics/config.json`. Without it the plugin shows tokens only, for bot folders only.
+
+```json
+{
+  "prices": { "opus": [5, 25, 0.5] },
+  "botNames": { "my-bot": "My Bot" },
+  "includeOtherSessions": true
+}
+```
+
+- `prices`: US$ per million tokens, `[input, output, cache read]`, keyed by a part of the model name (the longest
+  match wins). A 5-minute cache write costs 1.25 × input, a 1-hour one 2 ×. With prices set, Usage shows a Cost tile and
+  summary.json gets `totals.usd` and `totals.unpriced` (tokens of models with no price).
+- `botNames`: display names by bot folder.
+- `includeOtherSessions`: also count Claude Code sessions outside the bots' folders (workers started in workspaces,
+  your own sessions), shown as "Outside bot folders".
+
+Claude Code transcripts are read from `~/.claude/projects` and from each account profile Orca runs Claude under
+(`claude-profiles/<id>/home/projects` in Orca's data folder), each file once. Workers Orca dispatched show as the
+Worker kind, and a subagent's tokens count toward the run that started it.
+
 ## 1. Install
 
 **From the app:** open **Settings → Plugins**. Once Bot Metrics is listed in the community
